@@ -1,7 +1,7 @@
 // Vercel serverless entry point.
 //
 // Every incoming request is routed here (see ../vercel.json). We ensure the
-// MongoDB connection is ready (cached across warm invocations), then delegate
+// Postgres connection is ready (cached across warm invocations), then delegate
 // to the existing Express app, which handles the real /api/* routes.
 const app = require("../app");
 const connectDB = require("../config/db");

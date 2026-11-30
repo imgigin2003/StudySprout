@@ -1,20 +1,25 @@
 const PomodoroSession = require("../models/PomodoroSession");
+const Garden = require("../models/Garden");
 const User = require("../models/User");
+const { withTransaction } = require("../config/db");
+const { isUuid } = require("../utils/validate");
 
 const startSession = async (req, res, next) => {
   try {
     const { plotId, timeDuration } = req.body;
-    if (!plotId || !timeDuration) {
+    if (!plotId || !timeDuration || !isUuid(plotId)) {
       return res.status(403).json({ message: "Invalid Plot ID." });
     }
-    const user = await User.findById(req.user.id);
-    if (!user) {
-      return res.status(400).json({ message: "User Unauthorized." });
+    const duration = Number(timeDuration);
+    if (!PomodoroSession.ALLOWED_DURATIONS.includes(duration)) {
+      return res.status(400).json({
+        message: "Session length must be 5–60 minutes in steps of 5.",
+      });
     }
     const sessionDetail = await PomodoroSession.create({
-      user: req.user.id,
+      userId: req.user._id,
       plotId,
-      timeDuration,
+      timeDuration: duration,
     });
     res.status(201).json({ message: "Session Started.", sessionDetail });
   } catch (error) {
@@ -25,23 +30,50 @@ const startSession = async (req, res, next) => {
 const completeSession = async (req, res, next) => {
   try {
     const { sessionId } = req.body;
-    const session = await PomodoroSession.findById(sessionId);
-    if (!session) {
-      return res.status(404).json({ message: "Session not found." });
-    }
-    session.sessionCompleted += 1;
-    const user = await User.findById(req.user.id).populate("garden.plant");
-    const plot = user.garden.id(session.plotId);
-    plot.currentXP += session.timeDuration;
-    user.totalXP += session.timeDuration;
-    if (plot.currentXP >= plot.plant.xpValue) {
-      plot.plantStatus = "ready to harvest";
-    }
-    await session.save();
-    await user.save();
-    res
-      .status(201)
-      .json({ message: "Completed a session.", session, user: user.totalXP });
+    const userId = req.user._id;
+
+    const result = await withTransaction(async (client) => {
+      const session = isUuid(sessionId)
+        ? await PomodoroSession.findByIdForUser(sessionId, userId, client)
+        : null;
+      if (!session) {
+        return { status: 404, body: { message: "Session not found." } };
+      }
+      const plot = await Garden.getPlot(userId, session.plotId, client, {
+        forUpdate: true,
+      });
+      if (!plot || !plot.plant) {
+        return {
+          status: 404,
+          body: { message: "Plot not found in the garden" },
+        };
+      }
+
+      const currentXP = plot.currentXP + session.timeDuration;
+      const plantStatus =
+        currentXP >= plot.plant.xpValue ? "ready to harvest" : plot.plantStatus;
+      await Garden.updatePlot(plot._id, { currentXP, plantStatus }, client);
+      const totalXP = await User.addTotalXP(
+        userId,
+        session.timeDuration,
+        client,
+      );
+      const updated = await PomodoroSession.update(
+        session._id,
+        {
+          status: session.status,
+          sessionCompleted: session.sessionCompleted + 1,
+        },
+        client,
+      );
+
+      return {
+        status: 201,
+        body: { message: "Completed a session.", session: updated, user: totalXP },
+      };
+    });
+
+    res.status(result.status).json(result.body);
   } catch (error) {
     next(error);
   }
@@ -53,31 +85,63 @@ const stopSession = async (req, res, next) => {
     if (!sessionId) {
       return res.status(404).json({ message: "Session not found." });
     }
-    const session = await PomodoroSession.findById(sessionId);
-    let diff = Date.now() - session.startTime;
-    sessionInMin = Math.floor(diff / (1000 * 60));
-    if (sessionInMin > session.timeDuration) {
-      return res.status(500).json({ message: "Invalid Session Details." });
-    }
-    if (sessionInMin === 0) {
-      session.status = "canceled";
-      await session.save();
-      return res
-        .status(200)
-        .json({ message: "Session canceled. No XP gained." });
-    }
+    const userId = req.user._id;
 
-    const user = await User.findById(req.user.id).populate("garden.plant");
-    const plot = user.garden.id(session.plotId);
-    if (plot.currentXP >= plot.plant.xpValue) {
-      plot.plantStatus = "ready to harvest";
-    }
-    plot.currentXP += sessionInMin;
-    user.totalXP += sessionInMin;
-    session.status = "canceled";
-    await session.save();
-    await user.save();
-    res.status(200).json({ message: "Session stopped early." });
+    const result = await withTransaction(async (client) => {
+      const session = isUuid(sessionId)
+        ? await PomodoroSession.findByIdForUser(sessionId, userId, client)
+        : null;
+      if (!session) {
+        return { status: 404, body: { message: "Session not found." } };
+      }
+
+      const diff = Date.now() - new Date(session.startTime).getTime();
+      const sessionInMin = Math.floor(diff / (1000 * 60));
+      if (sessionInMin > session.timeDuration) {
+        return { status: 500, body: { message: "Invalid Session Details." } };
+      }
+      if (sessionInMin === 0) {
+        await PomodoroSession.update(
+          session._id,
+          { status: "canceled", sessionCompleted: session.sessionCompleted },
+          client,
+        );
+        return {
+          status: 200,
+          body: { message: "Session canceled. No XP gained." },
+        };
+      }
+
+      const plot = await Garden.getPlot(userId, session.plotId, client, {
+        forUpdate: true,
+      });
+      if (!plot || !plot.plant) {
+        return {
+          status: 404,
+          body: { message: "Plot not found in the garden" },
+        };
+      }
+      // Same order as before: readiness is checked against the XP the plot
+      // had before this partial session is added.
+      const plantStatus =
+        plot.currentXP >= plot.plant.xpValue
+          ? "ready to harvest"
+          : plot.plantStatus;
+      await Garden.updatePlot(
+        plot._id,
+        { currentXP: plot.currentXP + sessionInMin, plantStatus },
+        client,
+      );
+      await User.addTotalXP(userId, sessionInMin, client);
+      await PomodoroSession.update(
+        session._id,
+        { status: "canceled", sessionCompleted: session.sessionCompleted },
+        client,
+      );
+      return { status: 200, body: { message: "Session stopped early." } };
+    });
+
+    res.status(result.status).json(result.body);
   } catch (error) {
     next(error);
   }

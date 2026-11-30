@@ -5,7 +5,8 @@
   "main": "index.js",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
-    "start": "node server.js"
+    "start": "node server.js",
+    "db:init": "node scripts/initDb.js"
   },
   "keywords": [],
   "author": "",
@@ -20,7 +21,7 @@
     "express-validator": "^7.3.2",
     "http": "^0.0.1-security",
     "jsonwebtoken": "^9.0.3",
-    "mongoose": "^9.6.3"
+    "pg": "^8.23.1"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

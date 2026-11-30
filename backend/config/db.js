@@ -1,47 +1,105 @@
-const mongoose = require("mongoose");
+const { Pool } = require("pg");
 
-// Serverless-safe MongoDB connection.
+// Serverless-safe Postgres connection (Neon).
 //
-// On Vercel each request may hit a fresh function instance, so we cache the
-// connection (and the in-flight connect promise) on `global` to reuse it across
-// warm invocations instead of opening a new socket every time. On a normal
-// always-on server (server.js) this simply connects once and returns.
-let cached = global._mongooseConn;
+// On Vercel each request may hit a fresh function instance, so the pool (and
+// the one-time "connect + ensure schema" promise) is cached on `global` and
+// reused across warm invocations. On an always-on server (server.js) this
+// simply connects once.
+//
+// Use Neon's *pooled* connection string (host contains `-pooler`) as
+// DATABASE_URL on Vercel. The Neon Vercel integration sets it automatically.
+let cached = global._pgConn;
 if (!cached) {
-  cached = global._mongooseConn = { conn: null, promise: null };
+  cached = global._pgConn = { pool: null, ready: null };
 }
 
-const connectDB = async () => {
-  if (cached.conn) return cached.conn;
+const SCHEMA_SQL = require("../db/schema");
+// Arbitrary constant key so concurrent cold starts don't run DDL in parallel.
+const SCHEMA_LOCK_KEY = 4815162342;
 
-  if (!cached.promise) {
-    cached.promise = mongoose
-      .connect(process.env.MONGO_URI, {
-        dbName: "StudySproutDB",
-        serverSelectionTimeoutMS: 5000,
-        socketTimeoutMS: 45000,
-        retryWrites: true,
-        w: "majority",
-        // Keep the pool small — serverless instances are short-lived.
-        maxPoolSize: 5,
-      })
-      .then((conn) => {
-        console.log(`✅ MongoDB Connected: ${conn.connection.host}`);
-        return conn;
-      });
+const getPool = () => {
+  if (cached.pool) return cached.pool;
+
+  const connectionString = process.env.DATABASE_URL;
+  if (!connectionString) {
+    throw new Error("DATABASE_URL is not defined in environment variables");
   }
 
+  cached.pool = new Pool({
+    connectionString,
+    // Keep the pool small — serverless instances are short-lived.
+    max: Number(process.env.PG_POOL_MAX) || 5,
+    idleTimeoutMillis: 10000,
+    // Neon may need a moment to wake a suspended compute.
+    connectionTimeoutMillis: 10000,
+  });
+  cached.pool.on("error", (err) => {
+    console.error("❌ Postgres pool error:", err.message);
+  });
+  return cached.pool;
+};
+
+const query = (text, params) => getPool().query(text, params);
+
+// Run `fn(client)` inside a transaction; commits on success, rolls back on error.
+const withTransaction = async (fn) => {
+  const client = await getPool().connect();
   try {
-    cached.conn = await cached.promise;
+    await client.query("BEGIN");
+    const result = await fn(client);
+    await client.query("COMMIT");
+    return result;
   } catch (error) {
-    // Reset so the next request can retry instead of being stuck on a rejected
-    // promise. Throw (don't process.exit) so serverless functions stay alive.
-    cached.promise = null;
-    console.error("❌ MongoDB Connection Error:", error.message);
+    await client.query("ROLLBACK").catch(() => {});
     throw error;
+  } finally {
+    client.release();
   }
+};
 
-  return cached.conn;
+// Create tables/indexes if they don't exist yet (idempotent).
+const ensureSchema = async () => {
+  await withTransaction(async (client) => {
+    await client.query("SELECT pg_advisory_xact_lock($1)", [SCHEMA_LOCK_KEY]);
+    await client.query(SCHEMA_SQL);
+  });
+};
+
+const connectDB = async () => {
+  if (!cached.ready) {
+    cached.ready = (async () => {
+      const pool = getPool();
+      if (process.env.DB_AUTO_MIGRATE === "false") {
+        await pool.query("SELECT 1");
+      } else {
+        await ensureSchema();
+      }
+      console.log("✅ Postgres connected");
+      return pool;
+    })().catch((error) => {
+      // Reset so the next request can retry instead of being stuck on a
+      // rejected promise. Throw (don't process.exit) so serverless functions
+      // stay alive.
+      cached.ready = null;
+      console.error("❌ Postgres Connection Error:", error.message);
+      throw error;
+    });
+  }
+  return cached.ready;
+};
+
+const closeDB = async () => {
+  if (cached.pool) {
+    await cached.pool.end();
+    cached.pool = null;
+    cached.ready = null;
+  }
 };
 
 module.exports = connectDB;
+module.exports.connectDB = connectDB;
+module.exports.query = query;
+module.exports.withTransaction = withTransaction;
+module.exports.ensureSchema = ensureSchema;
+module.exports.closeDB = closeDB;
