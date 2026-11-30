@@ -1,16 +1,22 @@
 const Plant = require("../models/Plant");
-const User = require("../models/User");
+const Garden = require("../models/Garden");
+const { withTransaction } = require("../config/db");
+const { isUuid, toInt } = require("../utils/validate");
 
 const createPlant = async (req, res, next) => {
   const { name, plantType, xpValue, growthDuration, image, description } =
     req.body;
 
   try {
+    if (!name) {
+      return res.status(400).json({ message: "Plant name is required." });
+    }
     const newPlant = await Plant.create({
       name,
       plantType,
-      xpValue,
-      growthDuration,
+      xpValue: xpValue === undefined ? undefined : toInt(xpValue, 0),
+      growthDuration:
+        growthDuration === undefined ? undefined : toInt(growthDuration, 0),
       image,
       description,
     });
@@ -24,7 +30,7 @@ const createPlant = async (req, res, next) => {
 
 const getAllPlants = async (req, res, next) => {
   try {
-    const plants = await Plant.find();
+    const plants = await Plant.findAll();
     res.status(200).json({ plants });
   } catch (error) {
     console.error("Error Fetching Plants: ", error);
@@ -35,7 +41,7 @@ const getAllPlants = async (req, res, next) => {
 const getPlantById = async (req, res, next) => {
   try {
     const plantId = req.params.id;
-    const getPlant = await Plant.findById(plantId);
+    const getPlant = isUuid(plantId) ? await Plant.findById(plantId) : null;
     if (!getPlant) {
       return res.status(404).json({ message: "Plant not found" });
     }
@@ -47,12 +53,12 @@ const getPlantById = async (req, res, next) => {
 
 const getHarvestedPlants = async (req, res, next) => {
   try {
-    const user = await User.findById(req.user.id).populate("harvestedPlants");
+    const harvestedPlants = await Garden.listHarvested(req.user._id);
     res.status(200).json({
-      harvestedPlants: user.harvestedPlants,
+      harvestedPlants,
       stats: {
-        streakDays: user.streakDays,
-        totalXP: user.totalXP,
+        streakDays: req.user.streakDays,
+        totalXP: req.user.totalXP,
       },
     });
   } catch (error) {
@@ -66,18 +72,18 @@ const deleteHarvestedPlant = async (req, res, next) => {
     if (!plantId)
       return res.status(400).json({ message: "Plant ID is required." });
 
-    const user = await User.findById(req.user.id);
-    if (!user) return res.status(404).json({ message: "User not found." });
-
-    const exists = user.harvestedPlants.includes(plantId);
-    if (!exists)
+    const removed = isUuid(plantId)
+      ? await withTransaction(async (client) => {
+          const ok = await Garden.removeHarvested(req.user._id, plantId, client);
+          // Deleting the plant also removes it from the window display.
+          if (ok) await Plant.deleteById(plantId, client);
+          return ok;
+        })
+      : false;
+    if (!removed)
       return res
         .status(404)
         .json({ message: "Plant not found in harvested list." });
-
-    user.harvestedPlants.pull(plantId);
-    await user.save();
-    await Plant.findByIdAndDelete(plantId);
 
     res.status(200).json({ message: "Plant removed from shelf." });
   } catch (error) {

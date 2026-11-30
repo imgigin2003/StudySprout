@@ -48,7 +48,7 @@ StudySprout is a gamified productivity app that turns focused study time into a 
 | Frontend       | React 19, Vite, Tailwind CSS v3    |
 | UI Components  | shadcn/ui, Radix UI, Framer Motion |
 | Backend        | Node.js, Express                   |
-| Database       | MongoDB, Mongoose                  |
+| Database       | PostgreSQL (Neon), node-postgres   |
 | Authentication | JWT, Bcrypt                        |
 | Forms          | React Hook Form, Zod               |
 | HTTP Client    | Axios                              |
@@ -61,7 +61,8 @@ StudySprout is a gamified productivity app that turns focused study time into a 
 StudySprout/
 ├── backend/
 │   ├── controllers/        # Auth, garden, plant & pomodoro logic
-│   ├── models/             # Mongoose schemas (User, Plant, PomodoroSession)
+│   ├── db/                 # Postgres schema (applied automatically on startup)
+│   ├── models/             # Data access: SQL queries for users, plants, garden, sessions
 │   ├── routes/             # API endpoints
 │   └── middleware/         # Auth guards & error handling
 └── frontend/
@@ -98,7 +99,7 @@ npm install
 
 ```env
 PORT=3000
-MONGO_URI=your_mongodb_connection_string
+DATABASE_URL=postgresql://user:password@host/dbname?sslmode=require
 JWT_SECRET=your_secret_key
 ```
 
@@ -107,6 +108,22 @@ JWT_SECRET=your_secret_key
 ```bash
 npm start
 ```
+
+5. **Database:**
+
+The backend uses PostgreSQL. Any Postgres 13+ works locally; production uses [Neon](https://neon.com).
+Tables are created automatically the first time the server connects. To create them manually instead, run:
+
+```bash
+cd StudySprout/backend
+npm run db:init
+```
+
+### Deploying the backend on Vercel with Neon
+
+1. In your Vercel backend project, open **Storage** (or the Marketplace) and add **Neon**. Turn off the optional Auth add-on (StudySprout has its own auth).
+2. The integration sets `DATABASE_URL` automatically (use the pooled connection string if you set it by hand).
+3. Make sure `JWT_SECRET` is set, then redeploy. Tables are created on the first request.
 
 ### Frontend
 
@@ -117,12 +134,6 @@ npm run dev
 ```
 
 > Frontend runs on `http://localhost:5173` — make sure your backend is running on port `3000`.
-
-5. **Start the DB:**
-
-```bash
-mongod
-```
 
 ---
 

@@ -1,5 +1,6 @@
 const jwt = require("jsonwebtoken");
 const User = require("../models/User");
+const { isUuid } = require("../utils/validate");
 
 const protect = async (req, res, next) => {
   try {
@@ -14,7 +15,14 @@ const protect = async (req, res, next) => {
     if (token && token.startsWith("Bearer")) {
       token = token.split(" ")[1];
       const decoded = jwt.verify(token, JWT_SECRET);
-      req.user = await User.findById(decoded.id).select("-password");
+      // Tokens issued by the old MongoDB backend carry ObjectIds, not UUIDs.
+      const user = isUuid(decoded.id) ? await User.findById(decoded.id) : null;
+      if (!user) {
+        return res
+          .status(401)
+          .json({ message: "Not authorized, user not found" });
+      }
+      req.user = user;
       next();
     } else {
       res.status(401).json({ message: "Not authorized, no token" });
